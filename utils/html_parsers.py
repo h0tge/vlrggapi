@@ -156,13 +156,15 @@ def parse_eta_to_timedelta(eta_text: str) -> timedelta | None:
     eta_text = eta_text.strip()
     if not eta_text or "LIVE" in eta_text.upper() or "ago" in eta_text.lower():
         return None
-    pattern = re.findall(r"(\d+)\s*([dhm])", eta_text.lower())
+    pattern = re.findall(r"(\d+)\s*([wdhm])", eta_text.lower())
     if not pattern:
         return None
     total = timedelta()
     for value, unit in pattern:
         value = int(value)
-        if unit == "d":
+        if unit == "w":
+            total += timedelta(weeks=value)
+        elif unit == "d":
             total += timedelta(days=value)
         elif unit == "h":
             total += timedelta(hours=value)
@@ -256,10 +258,11 @@ def parse_match_timestamp(item, date_str: str) -> str:
         except (ValueError, OSError):
             pass
 
-    # Strategy 2: ETA countdown
     eta_elem = item.css_first(".ml-eta")
-    if eta_elem:
-        delta = parse_eta_to_timedelta(eta_elem.text())
+    eta_text = eta_elem.text() if eta_elem else ""
+    coarse_eta = bool(re.search(r"\d\s*[wd]", eta_text.lower()))
+    if eta_elem and not coarse_eta:
+        delta = parse_eta_to_timedelta(eta_text)
         if delta is not None:
             utc_dt = datetime.now(UTC) + delta
             return utc_dt.strftime("%Y-%m-%d %H:%M:%S")
@@ -271,6 +274,12 @@ def parse_match_timestamp(item, date_str: str) -> str:
         result = combine_date_and_time(date_str, time_text)
         if result:
             return result
+
+    if eta_elem and coarse_eta:
+        delta = parse_eta_to_timedelta(eta_text)
+        if delta is not None:
+            utc_dt = datetime.now(UTC) + delta
+            return utc_dt.strftime("%Y-%m-%d %H:%M:%S")
 
     return ""
 

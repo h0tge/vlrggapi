@@ -81,6 +81,12 @@ class TestParseEta:
     def test_days_hours(self):
         assert parse_eta_to_timedelta("1d 2h") == timedelta(days=1, hours=2)
 
+    def test_weeks_days(self):
+        assert parse_eta_to_timedelta("2w 1d") == timedelta(weeks=2, days=1)
+
+    def test_weeks_only(self):
+        assert parse_eta_to_timedelta("1w") == timedelta(weeks=1)
+
     def test_minutes_only(self):
         assert parse_eta_to_timedelta("30m") == timedelta(minutes=30)
 
@@ -115,6 +121,19 @@ class TestParseMatchTimestamp:
 
     def test_unparseable_data_utc_ts_falls_through(self):
         assert parse_match_timestamp(self._item("soon"), "") == ""
+
+    def test_coarse_week_eta_uses_date_header_and_time(self):
+        node = HTMLParser(
+            '<div><div class="match-item-time">5:00 AM</div><div class="ml-eta">2w 1d</div></div>'
+        ).body
+        assert parse_match_timestamp(node, "Mon, January 11, 2027") == "2027-01-11 10:00:00"
+
+    def test_coarse_week_eta_without_date_keeps_weeks(self):
+        from datetime import UTC, datetime
+        node = HTMLParser('<div><div class="ml-eta">2w 1d</div></div>').body
+        before = datetime.now(UTC) + timedelta(days=15)
+        parsed = datetime.strptime(parse_match_timestamp(node, ""), "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
+        assert abs((parsed - before).total_seconds()) < 10
 
 
 # --- combine_date_and_time ---
