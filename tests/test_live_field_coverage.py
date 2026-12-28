@@ -17,9 +17,6 @@ How it decides
   an unplayed match has no score, some listings have no event — so the check
   flags a *collapse* (#247 measured 0.0) rather than ordinary variance.
 
-  A map whose players all lack ACS has no published stats table, so its player
-  rows are not sampled at all (see ``has_published_stats``).
-
 Running it
   Contributor PRs never run the live part: ``pytest`` skips it unless
   ``FIELD_CHECK_LIVE=1``. The ``field-check`` workflow sets that and writes a
@@ -37,7 +34,6 @@ import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -51,27 +47,45 @@ REPORT_PATH = os.environ.get("FIELD_REPORT_PATH", "")
 # Sampled live records per endpoint. Low on purpose: one match-details call
 # already yields 10 players x N maps, and every extra page is a request to
 # vlr.gg from a job that runs daily.
-MATCHES = 2
-# Settled matches tried to find MATCHES with published stats. One light
-# match-details call each.
-MAX_CANDIDATES = 8
+MATCHES = 4
 TEAMS = 2
 PLAYERS = 2
+
+# vlr.gg renders the player table for matches it recorded no stats for, with
+# every value cell empty (#258). The stat-scoped rules measure only rows that
+# carry acs, so a sample with *no* such row is not evidence of health — it means
+# this run saw no stats at all, which must fail loudly instead of passing 0/0.
+MIN_STAT_RECORDS = 10
 
 # Per-player stats appear a while after a match ends: a match completed minutes
 # ago lists its maps but carries no ratings yet (measured 0/30 mid-matchday,
 # 30/30 from ~2 days back). Sampling only settled matches keeps the thresholds
 # strict instead of loosening them into uselessness.
-MIN_AGE_HOURS = 24
+#
+# 24h was too optimistic: the 2026-11-29 run sampled two ~1-day-old matches,
+# found ratings on neither (40/80) and filed #254, yet both were fully rated
+# hours later. Publication can lag past a day, so wait three. A real break still
+# shows as 0% on every sampled match, which is what the threshold is for.
+MIN_AGE_HOURS = 72
 
 
 @dataclass(frozen=True)
 class FieldRule:
-    """One field that must stay populated, with why its threshold is < 1.0."""
+    """One field that must stay populated, with why its threshold is < 1.0.
+
+    ``only_if`` names a sibling field that marks the record as carrying stats at
+    all. vlr.gg publishes the player table for matches it has no stats for, with
+    every value cell empty (#258), so "rating is empty" alone cannot distinguish
+    a broken rating parser from a match nobody recorded. Measured against
+    ``acs`` — present exactly when a player's stat row was recorded — the same
+    rule means "whenever we have stats, we have a rating", which is what a
+    parser break would violate.
+    """
 
     name: str
     threshold: float
     reason: str
+    only_if: str | None = None
 
 
 @dataclass(frozen=True)
@@ -87,6 +101,7 @@ class Coverage:
     present: int
     total: int
     threshold: float
+    only_if: str | None = None
 
     @property
     def ratio(self) -> float:
@@ -99,9 +114,10 @@ class Coverage:
         return self.total > 0 and self.ratio >= self.threshold
 
     def describe(self) -> str:
+        scope = f" of records with {self.only_if}" if self.only_if else ""
         return (
-            f"{self.endpoint}: {self.field} {self.present}/{self.total} "
-            f"({self.ratio:.0%}, needs >= {self.threshold:.0%})"
+            f"{self.endpoint}: {self.field} {self.present}/{self.total}"
+            f"{scope} ({self.ratio:.0%}, needs >= {self.threshold:.0%})"
         )
 
 
@@ -141,11 +157,10 @@ SPECS: tuple[EndpointSpec, ...] = (
             FieldRule(
                 "rating",
                 0.95,
-                "published stats carry a rating per player; sampled only >= 24h "
-                "old, and maps with no ACS at all are skipped: China National "
-                "Tournament S7 Pro Qualifier showed rating and ACS blank at 1d, "
-                "4d and 1w3d (793776, 793782, 793770, 788021, 2026-11-27, h0tge "
-                "#3). Blind spot: ACS breaking on only some maps hides those maps",
+                "measured only over rows that carry acs: a match vlr.gg recorded "
+                "no stats for is not a parser break (#258), a row with acs but "
+                "no rating is",
+                only_if="acs",
             ),
             FieldRule("name", 1.0, "the player cell always carries the alias"),
         ),
@@ -210,21 +225,37 @@ def has_value(value) -> bool:
 
 
 def coverage(records: list[dict], spec: EndpointSpec) -> list[Coverage]:
-    """Coverage of every declared field across ``records``."""
-    return [
-        Coverage(
-            endpoint=spec.label,
-            field=rule.name,
-            present=sum(1 for record in records if has_value(record.get(rule.name))),
-            total=len(records),
-            threshold=rule.threshold,
+    """Coverage of every declared field across ``records``.
+
+    A rule with ``only_if`` is measured only over records that carry that
+    sibling field, so a match vlr.gg has no stats for cannot look like a broken
+    field parser.
+    """
+    result = []
+    for rule in spec.fields:
+        pool = records
+        if rule.only_if is not None:
+            pool = [r for r in records if has_value(r.get(rule.only_if))]
+        result.append(
+            Coverage(
+                endpoint=spec.label,
+                field=rule.name,
+                present=sum(1 for record in pool if has_value(record.get(rule.name))),
+                total=len(pool),
+                threshold=rule.threshold,
+                only_if=rule.only_if,
+            )
         )
-        for rule in spec.fields
-    ]
+    return result
 
 
 def failures(all_coverage: list[Coverage]) -> list[Coverage]:
     return [item for item in all_coverage if not item.ok]
+
+
+def stat_records(records: list[dict]) -> int:
+    """How many records actually carry stats (acs present)."""
+    return sum(1 for record in records if has_value(record.get("acs")))
 
 
 # ---------------------------------------------------------------------------
@@ -235,8 +266,8 @@ def failures(all_coverage: list[Coverage]) -> list[Coverage]:
 def test_fully_populated_payload_passes():
     spec = SPEC_BY_LABEL["match details players"]
     records = [
-        {"agent": "Viper", "rating": "1.23", "name": "Dillon"},
-        {"agent": "Jett", "rating": "1.05", "name": "Hasagi"},
+        {"agent": "Viper", "rating": "1.23", "acs": "260", "name": "Dillon"},
+        {"agent": "Jett", "rating": "1.05", "acs": "197", "name": "Hasagi"},
     ]
 
     result = coverage(records, spec)
@@ -249,9 +280,9 @@ def test_emptied_agent_column_fails_and_names_the_field():
     """The #247 shape: everything parses, agents are all empty strings."""
     spec = SPEC_BY_LABEL["match details players"]
     records = [
-        {"agent": "", "rating": "1.23", "name": "Dillon"},
-        {"agent": "   ", "rating": "1.15", "name": "Hasagi"},
-        {"agent": None, "rating": "0.97", "name": "wertlle"},
+        {"agent": "", "rating": "1.23", "acs": "260", "name": "Dillon"},
+        {"agent": "   ", "rating": "1.15", "acs": "197", "name": "Hasagi"},
+        {"agent": None, "rating": "0.97", "acs": "162", "name": "wertlle"},
     ]
 
     broken = failures(coverage(records, spec))
@@ -366,62 +397,15 @@ def select_settled(
     return settled
 
 
-def has_published_stats(players: list[dict]) -> bool:
-    """False when vlr.gg shows the scoreboard with no stats table behind it.
+async def _collect_live() -> tuple[dict[str, list[dict]], dict]:
+    """Sample the live API.
 
-    Keyed on ACS, never on rating: a lost rating column must still fail.
+    Returns ``({endpoint label: records}, meta)`` where ``meta`` records what
+    was sampled — chiefly each match's age stamp, so a coverage failure can be
+    told apart from stats that simply had not been published yet.
     """
-    return any(has_value(player.get("acs")) for player in players)
-
-
-async def _collect_details(
-    client, match_ids: list[str], collected: dict[str, list[dict]]
-) -> tuple[list[str], int]:
-    """Sample matches until ``MATCHES`` of them had published player stats.
-
-    Returns the team ids seen and how many maps had no published stats.
-    """
-    team_ids: list[str] = []
-    skipped = sampled = 0
-    for match_id in match_ids:
-        if sampled == MATCHES:
-            break
-        get_rate_limiter()._stores.clear()
-        # light: nothing here reads the performance/economy tabs.
-        response = await client.get(f"/v2/match/{match_id}/details?light=true")
-        detail = _first_segment(response.json())
-        published = False
-        for team in detail.get("teams") or []:
-            if team.get("id") and team["id"] not in team_ids:
-                team_ids.append(str(team["id"]))
-        for map_entry in detail.get("maps") or []:
-            collected["match details maps"].append(
-                {
-                    "map_name": map_entry.get("map_name"),
-                    "score": map_entry.get("score"),
-                }
-            )
-            sides = map_entry.get("players") or {}
-            players = [*(sides.get("team1") or []), *(sides.get("team2") or [])]
-            if not has_published_stats(players):
-                skipped += 1
-                continue
-            published = True
-            collected["match details players"].extend(
-                {
-                    "name": player.get("name"),
-                    "agent": player.get("agent"),
-                    "rating": player.get("rating"),
-                }
-                for player in players
-            )
-        sampled += published
-    return team_ids, skipped
-
-
-async def _collect_live() -> dict[str, list[dict]]:
-    """Sample the live API and return ``{endpoint label: records}``."""
     collected: dict[str, list[dict]] = {spec.label: [] for spec in SPECS}
+    meta: dict = {"match_ages": {}}
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test", timeout=180
     ) as client:
@@ -431,11 +415,52 @@ async def _collect_live() -> dict[str, list[dict]]:
         results = [r for r in _segments(results_payload) if isinstance(r, dict)]
         collected["match results"] = results
 
-        team_ids, skipped = await _collect_details(
-            client, select_settled(results, limit=MAX_CANDIDATES), collected
-        )
-        print(f"\nmaps skipped (no published stats): {skipped}")
+        match_ids = select_settled(results)
+        meta["match_ages"] = {
+            str(r.get("match_id")): r.get("time_completed")
+            for r in results
+            if str(r.get("match_id")) in match_ids
+        }
+        team_ids: list[str] = []
         player_ids: list[str] = []
+        meta["matches"] = []
+
+        for match_id in match_ids:
+            get_rate_limiter()._stores.clear()
+            detail = _first_segment(
+                (await client.get(f"/v2/match/{match_id}/details")).json()
+            )
+            for team in detail.get("teams") or []:
+                if team.get("id") and team["id"] not in team_ids:
+                    team_ids.append(str(team["id"]))
+            match_players: list[dict] = []
+            for map_entry in detail.get("maps") or []:
+                collected["match details maps"].append(
+                    {
+                        "map_name": map_entry.get("map_name"),
+                        "score": map_entry.get("score"),
+                    }
+                )
+                for side in ("team1", "team2"):
+                    for player in (map_entry.get("players") or {}).get(side) or []:
+                        record = {
+                            "name": player.get("name"),
+                            "agent": player.get("agent"),
+                            "rating": player.get("rating"),
+                            "acs": player.get("acs"),
+                        }
+                        collected["match details players"].append(record)
+                        match_players.append(record)
+            # Per-match evidence: a match with no stats at all is a data state,
+            # not a broken field, and the report must say which is which.
+            meta["matches"].append(
+                {
+                    "match_id": match_id,
+                    "age": meta["match_ages"].get(match_id),
+                    "players": len(match_players),
+                    "with_stats": stat_records(match_players),
+                }
+            )
 
         for team_id in team_ids[:TEAMS]:
             get_rate_limiter()._stores.clear()
@@ -464,10 +489,14 @@ async def _collect_live() -> dict[str, list[dict]]:
             e for e in _segments(events_payload) if isinstance(e, dict)
         ]
 
-    return collected
+    return collected, meta
 
 
-def _write_report(all_coverage: list[Coverage], collected: dict[str, list[dict]]) -> None:
+def _write_report(
+    all_coverage: list[Coverage],
+    collected: dict[str, list[dict]],
+    meta: dict | None = None,
+) -> None:
     if not REPORT_PATH:
         return
     report = {
@@ -485,6 +514,14 @@ def _write_report(all_coverage: list[Coverage], collected: dict[str, list[dict]]
             for item in all_coverage
         ],
         "sampled": {label: len(records) for label, records in collected.items()},
+        "players_with_stats": stat_records(collected.get("match details players", [])),
+        # A coverage failure on a freshly-played match is usually stats that
+        # were not published yet, so record how old each sampled match was.
+        "sampled_match_ages": dict((meta or {}).get("match_ages") or {}),
+        # Per-match evidence: how many players each match contributed and how
+        # many of those carried stats. A field that is empty only on matches
+        # with stats==0 is a data state; empty on the others is a break.
+        "matches": list((meta or {}).get("matches") or []),
         "failures": [
             {"endpoint": item.endpoint, "field": item.field,
              "present": item.present, "total": item.total,
@@ -500,17 +537,40 @@ def _write_report(all_coverage: list[Coverage], collected: dict[str, list[dict]]
 )
 def test_live_field_coverage():
     """Every declared field still carries data on the live vlr.gg API."""
-    collected = asyncio.run(_collect_live())
+    collected, meta = asyncio.run(_collect_live())
 
     all_coverage: list[Coverage] = []
     for label, records in collected.items():
         all_coverage.extend(coverage(records, SPEC_BY_LABEL[label]))
 
-    _write_report(all_coverage, collected)
+    _write_report(all_coverage, collected, meta)
+
+    print("\nsampled match ages:")
+    for match_id, stamp in (meta.get("match_ages") or {}).items():
+        print(f"  {match_id}: {stamp}")
+
+    print("\nsampled matches (players / with stats):")
+    for row in meta.get("matches") or []:
+        print(
+            f"  {row['match_id']}: {row['players']}/{row['with_stats']} with stats"
+            f"  ({row['age']})"
+        )
 
     print("\nfield coverage:")
     for item in all_coverage:
         print(f"  {'ok  ' if item.ok else 'FAIL'} {item.describe()}")
+
+    players = collected["match details players"]
+    stats_seen = stat_records(players)
+    print(f"\nplayers with stats: {stats_seen}/{len(players)}")
+
+    # 0/0 on a stat-scoped rule proves nothing, so require the sample to have
+    # actually contained stats before trusting a pass.
+    assert stats_seen >= MIN_STAT_RECORDS, (
+        f"only {stats_seen}/{len(players)} sampled players carried stats; vlr.gg "
+        f"published none in this sample, so the stat-scoped rules had nothing "
+        f"to measure (needs >= {MIN_STAT_RECORDS})"
+    )
 
     broken = failures(all_coverage)
     assert not broken, "field coverage collapsed:\n  " + "\n  ".join(
@@ -539,8 +599,21 @@ def test_select_settled_skips_fresh_matches_and_respects_limit():
         {"match_id": "6", "time_completed": "unknown"},
     ]
 
-    assert select_settled(results, limit=2) == ["3", "4"]
-    assert select_settled(results, limit=10) == ["3", "4", "5"]
+    assert select_settled(results, min_age_hours=24, limit=2) == ["3", "4"]
+    assert select_settled(results, min_age_hours=24, limit=10) == ["3", "4", "5"]
+
+
+def test_default_settle_window_rejects_matches_under_three_days():
+    """#254: a ~1-day-old match had no ratings yet, so 24h is not enough."""
+    results = [
+        {"match_id": "fresh", "time_completed": "1d 0h ago"},
+        {"match_id": "lagging", "time_completed": "2d 0h ago"},
+        {"match_id": "settled", "time_completed": "4d 0h ago"},
+    ]
+
+    assert select_settled(results) == ["settled"]
+    assert age_hours("3d 0h ago") >= MIN_AGE_HOURS
+    assert age_hours("2d 23h ago") < MIN_AGE_HOURS
 
 
 def test_select_settled_is_empty_when_every_match_is_fresh():
@@ -552,58 +625,44 @@ def test_select_settled_is_empty_when_every_match_is_fresh():
         assert not coverage([], spec)[0].ok
 
 
-# Player rows as parsed from vlr.gg on 2026-11-27. 793776 is China National
-# Tournament, which publishes the scoreboard's KDA but no rating or ACS.
-UNPUBLISHED_PLAYER = {"name": "Ninebody", "agent": "Waylay", "rating": "", "acs": ""}
-PUBLISHED_PLAYER = {"name": "Deadly10", "agent": "Chamber", "rating": "1.33", "acs": "252"}
+def test_stat_scoped_rule_ignores_rows_the_match_has_no_stats_for():
+    """#258: rows with no acs are a stat-less match, not a broken rating field."""
+    spec = SPEC_BY_LABEL["match details players"]
+    records = [
+        {"agent": "Fade", "rating": "1.20", "acs": "240", "name": "a"},
+        {"agent": "Omen", "rating": "0.95", "acs": "180", "name": "b"},
+        # vlr.gg rendered the table but recorded nothing for this match
+        {"agent": "Jett", "rating": "", "acs": "", "name": "c"},
+        {"agent": "Sage", "rating": "", "acs": "", "name": "d"},
+    ]
+
+    result = {item.field: item for item in coverage(records, spec)}
+
+    assert result["rating"].ok
+    assert result["rating"].total == 2  # only the rows that carried stats
+    assert result["name"].total == 4  # name is not stat-scoped
+    assert failures(list(result.values())) == []
 
 
-class _FakeDetails:
-    """Stands in for the API client: one single-map match per id."""
+def test_stat_scoped_rule_still_catches_a_missing_rating_when_stats_exist():
+    spec = SPEC_BY_LABEL["match details players"]
+    records = [
+        {"agent": "Fade", "rating": "1.20", "acs": "240", "name": "a"},
+        {"agent": "Omen", "rating": "", "acs": "180", "name": "b"},
+    ]
 
-    def __init__(self, players_by_id: dict[str, dict]):
-        self.players_by_id = players_by_id
-        self.fetched: list[str] = []
+    broken = failures(coverage(records, spec))
 
-    async def get(self, url: str):
-        match_id = url.split("/")[3]
-        self.fetched.append(match_id)
-        player = self.players_by_id[match_id]
-        detail = {
-            "maps": [
-                {"map_name": "Lotus", "score": {}, "players": {"team1": [player]}}
-            ]
-        }
-        return SimpleNamespace(json=lambda: {"data": {"segments": [detail]}})
+    assert [item.field for item in broken] == ["rating"]
+    assert broken[0].present == 1 and broken[0].total == 2
+    assert "of records with acs" in broken[0].describe()
 
 
-def test_unpublished_maps_are_skipped_and_do_not_use_up_the_sample():
-    client = _FakeDetails(
-        {
-            "1": UNPUBLISHED_PLAYER,
-            "2": UNPUBLISHED_PLAYER,
-            "3": PUBLISHED_PLAYER,
-            "4": PUBLISHED_PLAYER,
-            "5": PUBLISHED_PLAYER,
-        }
-    )
-    collected = {spec.label: [] for spec in SPECS}
+def test_stats_guard_rejects_a_sample_with_no_stats_at_all():
+    """0/0 on a stat-scoped rule must not read as healthy."""
+    records = [{"agent": "Jett", "rating": "", "acs": "", "name": f"p{i}"} for i in range(50)]
 
-    _, skipped = asyncio.run(_collect_details(client, list("12345"), collected))
-
-    assert client.fetched == ["1", "2", "3", "4"]
-    assert skipped == 2
-    players = coverage(collected["match details players"], SPEC_BY_LABEL["match details players"])
-    assert [item.total for item in players] == [2, 2, 2]
-    assert failures(players) == []
-
-
-def test_lost_rating_column_still_fails_on_a_published_map():
-    """ACS present means vlr.gg published the table, so a blank rating is ours."""
-    client = _FakeDetails({"1": {**PUBLISHED_PLAYER, "rating": ""}})
-    collected = {spec.label: [] for spec in SPECS}
-
-    asyncio.run(_collect_details(client, ["1"], collected))
-
-    players = coverage(collected["match details players"], SPEC_BY_LABEL["match details players"])
-    assert [item.field for item in failures(players)] == ["rating"]
+    assert stat_records(records) == 0
+    assert stat_records(records) < MIN_STAT_RECORDS
+    # name still passes, which is exactly why the guard is needed
+    assert all(item.ok for item in coverage(records, SPEC_BY_LABEL["match details players"]) if item.field == "name")
